@@ -1,0 +1,13 @@
+# signing key: never commit
+*.keystore
+*.jks
+*.idsig
+# build output
+android/build/
+# per-PC deck config (contains the pairing token) and cached icons
+pc-companion/deck.json
+pc-companion/icons/
+__pycache__/
+*.pyc
+# original v3 APK
+DotStandby.apk
