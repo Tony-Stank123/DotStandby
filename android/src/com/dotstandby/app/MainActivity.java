@@ -20,9 +20,13 @@ import android.os.PowerManager;
 import android.os.Vibrator;
 import android.provider.ContactsContract;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -31,7 +35,10 @@ import android.view.WindowManager;
 import android.view.animation.Interpolator;
 import android.view.animation.OvershootInterpolator;
 import android.view.animation.PathInterpolator;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -39,8 +46,12 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
+import java.util.Locale;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final int ALLOWED_CATEGORIES = 44;
@@ -92,6 +103,7 @@ public class MainActivity extends Activity {
     private DeckClient deckClient;
     private int deckState = DeckClient.OFFLINE;
     private String deckPc = "";
+    private List<DeckClient.Tile> deckTiles = new ArrayList<>();
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -186,9 +198,17 @@ public class MainActivity extends Activity {
             @Override public void onLaunch(DeckClient.Tile tile, final int index) {
                 stopAlarm();
                 deckClient.launch(tile, new DeckClient.LaunchResult() {
-                    @Override public void done(boolean ok, String message) { deck.result(index, ok, message); }
+                    @Override public void done(boolean ok, String message, List<String> steps) {
+                        deck.result(index, ok, message);
+                        for (String s : steps) runPhoneStep(s);
+                    }
                 });
             }
+            @Override public void onEditMove(DeckClient.Tile t, int index) { sendEdit(json("op", "move", "id", t.id, "index", index), false); }
+            @Override public void onEditRemove(DeckClient.Tile t) { sendEdit(json("op", "remove", "id", t.id), true); }
+            @Override public void onEditTile(DeckClient.Tile t) { showRename(t); }
+            @Override public void onEditAdd() { showAdd(); }
+            @Override public void onEditDone() { deck.setEditing(false); }
             @Override public void onExit() {
                 hideDeck();
                 view.requestMode(StandbyView.TIMER);
@@ -201,7 +221,10 @@ public class MainActivity extends Activity {
         root.addView(deckLayer, new FrameLayout.LayoutParams(-1, -1));
         deckClient = new DeckClient(this, sp);
         deckClient.setListener(new DeckClient.Listener() {
-            @Override public void onDeck(List<DeckClient.Tile> tiles, int columns) { deck.setTiles(tiles, columns); }
+            @Override public void onDeck(List<DeckClient.Tile> tiles, int columns) {
+                deckTiles = tiles;
+                deck.setTiles(tiles, columns);
+            }
             @Override public void onState(int state, String pcName) {
                 deckState = state;
                 deckPc = pcName;
@@ -294,6 +317,7 @@ public class MainActivity extends Activity {
         if (panel != null) { hidePanel(); return; }
         if (browsing) { cancelBrowse(); return; }
         if (controlsShown) { hideControls(); return; }
+        if (deck.editing()) { deck.setEditing(false); return; }
         if (deckShown) { hideDeck(); view.requestMode(StandbyView.CLOCK); return; }
         super.onBackPressed();
     }
@@ -500,12 +524,383 @@ public class MainActivity extends Activity {
     private void hideDeck() {
         if (!deckShown) return;
         deckShown = false;
+        deck.setEditing(false);
         deckClient.stop();
         deckLayer.animate().cancel();
         deckLayer.animate().translationX(root.getWidth() * 0.28f).alpha(0f).setDuration(260).setInterpolator(ACCEL)
             .withEndAction(new Runnable() {
                 @Override public void run() { if (!deckShown) deckLayer.setVisibility(View.GONE); }
             }).start();
+    }
+
+    // ---------------------------------------------------------------- deck editing
+
+    private static JSONObject json(Object... kv) {
+        JSONObject o = new JSONObject();
+        try {
+            for (int i = 0; i < kv.length; i += 2) o.put((String) kv[i], kv[i + 1]);
+        } catch (Exception ignored) {
+        }
+        return o;
+    }
+
+    private void startEdit() {
+        if (deckState != DeckClient.ONLINE) { deck.showBanner("CONNECT TO THE PC TO EDIT", 0xFFE0A030); return; }
+        if (!deckClient.canEdit()) { deck.showBanner("UPDATE DECK.PY ON THE PC TO EDIT HERE", 0xFFE0A030); return; }
+        hideControls();
+        deck.setEditing(true);
+        deckClient.apps(new DeckClient.AppsResult() {  // warm up the PC's app list
+            @Override public void done(List<String> apps, List<String[]> keys) { }
+        });
+    }
+
+    private void sendEdit(JSONObject body, final boolean announce) {
+        deckClient.edit(body, new DeckClient.LaunchResult() {
+            @Override public void done(boolean ok, String message, List<String> steps) {
+                if (!ok) deck.showBanner(message, 0xFFE5484D);
+                else if (announce) deck.showBanner(message, accent());
+            }
+        });
+    }
+
+    private void addTile(JSONObject body) {
+        hidePanel();
+        deckClient.edit(body, new DeckClient.LaunchResult() {
+            @Override public void done(boolean ok, String message, List<String> steps) {
+                deck.showBanner(message, ok ? accent() : 0xFFE5484D);
+                if (ok) handler.postDelayed(new Runnable() { @Override public void run() { deck.showLastPage(); } }, 250L);
+            }
+        });
+    }
+
+    /** Steps a routine runs on the phone itself. */
+    private void runPhoneStep(String s) {
+        if (s.startsWith("timer=")) {
+            int min;
+            try { min = Integer.parseInt(s.substring(6)); } catch (NumberFormatException e) { return; }
+            chrono.tmSetTotal(min * 60000L);
+            chrono.tmToggle();
+            goLater(StandbyView.TIMER);
+        } else if (s.equals("stopwatch")) {
+            if (!chrono.swRunning) chrono.swToggle();
+            goLater(StandbyView.STOPWATCH);
+        } else if (s.equals("clock")) {
+            goLater(StandbyView.CLOCK);
+        } else if (s.equals("dnd=on")) {
+            if (!hasDndAccess()) { deck.showBanner("ALLOW DO NOT DISTURB ACCESS IN MENU", 0xFFE0A030); return; }
+            sp.edit().putBoolean("dnd", true).commit();
+            enterDnd();
+        } else if (s.equals("dnd=off")) {
+            sp.edit().putBoolean("dnd", false).commit();
+            restoreDnd();
+        }
+        drainStats();
+        chrono.save(sp);
+        restartTick();
+    }
+
+    /** Leaves the deck after the tile's confirmation ring has played. */
+    private void goLater(final int target) {
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { if (deckShown) { hideDeck(); view.requestMode(target); } }
+        }, 750L);
+    }
+
+    private EditText field(String hint, String value, boolean url) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setSelection(e.length());
+        e.setTypeface(mono);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        e.setTextColor(0xFFFFFFFF);
+        e.setHintTextColor(0xFF6A6A6A);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | (url ? InputType.TYPE_TEXT_VARIATION_URI : InputType.TYPE_TEXT_FLAG_CAP_WORDS));
+        e.setTypeface(mono);
+        e.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        e.setPadding(dp(16), dp(13), dp(16), dp(13));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(0xFF161616);
+        g.setCornerRadius(dp(16));
+        g.setStroke(dp(1), 0xFF2E2E2E);
+        e.setBackground(g);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(12);
+        e.setLayoutParams(lp);
+        onText(e, null);
+        return e;
+    }
+
+    /** Runs r on every change; typing also keeps the panel from timing out. */
+    private void onText(EditText e, final Runnable r) {
+        e.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                if (panel != null) bumpPanel();
+                if (r != null) r.run();
+            }
+        });
+    }
+
+    /** What Enter does in a field: closes the keyboard, then runs r (may be null). */
+    private void onEnter(final EditText e, final Runnable r) {
+        e.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override public boolean onEditorAction(TextView v, int action, KeyEvent k) {
+                if (k != null && k.getAction() != KeyEvent.ACTION_DOWN) return true;
+                InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (im != null) im.hideSoftInputFromWindow(e.getWindowToken(), 0);
+                if (r != null) r.run();
+                return true;
+            }
+        });
+    }
+
+    /** Focuses a field and opens the keyboard once the card has slid in. */
+    private void typeInto(final EditText e) {
+        e.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!e.isAttachedToWindow()) return;
+                e.requestFocus();
+                InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (im != null) im.showSoftInput(e, 0);
+            }
+        }, 300L);
+    }
+
+    private View.OnClickListener click(final Runnable r) {
+        return new View.OnClickListener() { @Override public void onClick(View v) { r.run(); } };
+    }
+
+    private void needText(EditText e, String why) {
+        e.setHint(why);
+        e.setHintTextColor(0xFFE5484D);
+        e.requestFocus();
+    }
+
+    private void closeButton(LinearLayout c, String s, final Runnable r) {
+        c.addView(pbutton(s, false, new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r == null) hidePanel(); else r.run(); }
+        }));
+    }
+
+    private final Runnable backToAdd = new Runnable() { @Override public void run() { showAdd(); } };
+
+    private void showAdd() {
+        LinearLayout c = newCard("ADD A TILE");
+        c.addView(pbutton("INSTALLED APP", false, new View.OnClickListener() { @Override public void onClick(View v) { showAddApp(); } }));
+        c.addView(pbutton("WEBSITE", false, new View.OnClickListener() { @Override public void onClick(View v) { showAddSite(); } }));
+        c.addView(pbutton("MEDIA KEY", false, new View.OnClickListener() { @Override public void onClick(View v) { showAddKey(); } }));
+        c.addView(pbutton("ROUTINE  ·  SEVERAL STEPS IN ONE TAP", false, new View.OnClickListener() { @Override public void onClick(View v) { showAddRoutine(); } }));
+        closeButton(c, "CANCEL", null);
+        wrapCard(c, false);
+    }
+
+    private TextView listRow(String s) {
+        TextView t = label(s, 13f, 0xFFE0E0E0);
+        t.setLetterSpacing(0.02f);
+        t.setSingleLine(true);
+        t.setPadding(dp(8), dp(13), dp(8), dp(13));
+        pressable(t);
+        return t;
+    }
+
+    private void showAddApp() {
+        LinearLayout c = newCard("INSTALLED APP");
+        final EditText find = field("Search", "", false);
+        onEnter(find, null);
+        c.addView(find);
+        final TextView note = label("READING THE PC'S APP LIST…", 10.5f, GREY);
+        note.setPadding(0, dp(12), 0, dp(4));
+        c.addView(note);
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        c.addView(list, new LinearLayout.LayoutParams(-1, -2));
+        closeButton(c, "BACK", backToAdd);
+        final List<String> all = new ArrayList<>();
+        final Runnable fill = new Runnable() {
+            @Override public void run() {
+                String q = find.getText().toString().trim().toLowerCase(Locale.ROOT);
+                list.removeAllViews();
+                int hits = 0;
+                for (final String name : all) {
+                    if (!name.toLowerCase(Locale.ROOT).contains(q)) continue;
+                    if (++hits > 30) continue;
+                    TextView row = listRow(name);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { addTile(json("op", "add", "kind", "app", "name", name)); }
+                    });
+                    list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+                }
+                note.setText(hits == 0 ? "NO MATCHING APPS" : (hits > 30 ? hits + " APPS  ·  TYPE TO NARROW" : hits + (hits == 1 ? " APP" : " APPS")));
+            }
+        };
+        wrapCard(c, false);
+        deckClient.apps(new DeckClient.AppsResult() {
+            @Override public void done(List<String> apps, List<String[]> keys) {
+                if (apps == null) { note.setText("COULDN'T REACH THE PC"); return; }
+                all.addAll(apps);
+                fill.run();
+                onText(find, fill);
+            }
+        });
+    }
+
+    private void showAddSite() {
+        LinearLayout c = newCard("WEBSITE");
+        final EditText url = field("Address, like youtube.com", "", true);
+        final EditText name = field("Name (optional)", "", false);
+        c.addView(url);
+        c.addView(name);
+        final Runnable add = new Runnable() {
+            @Override public void run() {
+                String u = url.getText().toString().trim();
+                if (u.isEmpty()) { needText(url, "Type an address"); return; }
+                addTile(json("op", "add", "kind", "url", "url", u, "label", name.getText().toString().trim()));
+            }
+        };
+        url.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        onEnter(name, add);
+        c.addView(pbutton("ADD", true, click(add)));
+        closeButton(c, "BACK", backToAdd);
+        wrapCard(c, false);
+        typeInto(url);
+    }
+
+    private void showAddKey() {
+        LinearLayout c = newCard("MEDIA KEY");
+        final TextView note = label("LOADING…", 10.5f, GREY);
+        note.setPadding(0, dp(12), 0, dp(4));
+        c.addView(note);
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        c.addView(list, new LinearLayout.LayoutParams(-1, -2));
+        closeButton(c, "BACK", backToAdd);
+        wrapCard(c, false);
+        deckClient.apps(new DeckClient.AppsResult() {
+            @Override public void done(List<String> apps, List<String[]> keys) {
+                if (apps == null) { note.setText("COULDN'T REACH THE PC"); return; }
+                note.setText("PICK ONE");
+                for (final String[] k : keys) {
+                    TextView row = listRow(k[1]);
+                    row.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { addTile(json("op", "add", "kind", "key", "key", k[0])); }
+                    });
+                    list.addView(row, new LinearLayout.LayoutParams(-1, -2));
+                }
+            }
+        });
+    }
+
+    /** Pick existing tiles in the order they should run, plus what the phone should do afterwards. */
+    private void showAddRoutine() {
+        LinearLayout c = newCard("ROUTINE");
+        final EditText name = field("Name, like Study", "", false);
+        onEnter(name, null);
+        c.addView(name);
+        TextView h1 = label("TAP TILES IN THE ORDER THEY SHOULD RUN", 10.5f, GREY);
+        h1.setPadding(0, dp(16), 0, dp(4));
+        c.addView(h1);
+        final List<String> picked = new ArrayList<>();
+        final List<TextView> rows = new ArrayList<>();
+        final List<DeckClient.Tile> tiles = new ArrayList<>(deckTiles);
+        final Runnable paint = new Runnable() {
+            @Override public void run() {
+                for (int i = 0; i < rows.size(); i++) {
+                    int n = picked.indexOf(tiles.get(i).id);
+                    rows.get(i).setText((n < 0 ? "·  " : (n + 1) + "  ") + tiles.get(i).label);
+                    rows.get(i).setTextColor(n < 0 ? 0xFF9A9A9A : 0xFFFFFFFF);
+                }
+            }
+        };
+        for (final DeckClient.Tile t : tiles) {
+            TextView row = listRow(t.label);
+            row.setPadding(dp(8), dp(10), dp(8), dp(10));
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (!picked.remove(t.id)) picked.add(t.id);
+                    paint.run();
+                }
+            });
+            rows.add(row);
+            c.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        paint.run();
+        TextView h2 = label("THEN, ON THIS PHONE", 10.5f, GREY);
+        h2.setPadding(0, dp(14), 0, 0);
+        c.addView(h2);
+        final int[] dnd = {0}, clock = {0};
+        c.addView(chips(new String[]{"DND: LEAVE", "DND ON", "DND OFF"}, dnd));
+        c.addView(chips(new String[]{"STAY ON DECK", "TIMER 25M", "TIMER 50M", "STOPWATCH", "CLOCK"}, clock));
+        final TextView err = label("", 10.5f, 0xFFE5484D);
+        err.setPadding(0, dp(10), 0, 0);
+        c.addView(err);
+        c.addView(pbutton("ADD ROUTINE", true, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String n = name.getText().toString().trim();
+                JSONArray phone = new JSONArray();
+                if (dnd[0] > 0) phone.put(dnd[0] == 1 ? "dnd=on" : "dnd=off");
+                if (clock[0] > 0) phone.put(new String[]{"timer=25", "timer=50", "stopwatch", "clock"}[clock[0] - 1]);
+                if (n.isEmpty()) { needText(name, "Give it a name"); err.setText("GIVE THE ROUTINE A NAME"); return; }
+                if (picked.isEmpty() && phone.length() == 0) { err.setText("PICK AT LEAST ONE STEP"); return; }
+                addTile(json("op", "add", "kind", "multi", "label", n, "tiles", new JSONArray(picked), "phone", phone));
+            }
+        }));
+        closeButton(c, "BACK", backToAdd);
+        wrapCard(c, false);
+    }
+
+    /** One-of-many chips that write the picked index to sel[0]. */
+    private View chips(String[] names, final int[] sel) {
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        final LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, dp(8), 0, 0);
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            TextView t = label(names[i], 11f, i == sel[0] ? 0xFFFFFFFF : GREY);
+            t.setPadding(dp(14), dp(9), dp(14), dp(9));
+            t.setSingleLine(true);
+            t.setBackground(pill(i == sel[0], 0xFF2E2E2E, 18));
+            t.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    sel[0] = idx;
+                    for (int k = 0; k < row.getChildCount(); k++) {
+                        TextView o = (TextView) row.getChildAt(k);
+                        o.setBackground(pill(k == idx, 0xFF2E2E2E, 18));
+                        o.setTextColor(k == idx ? 0xFFFFFFFF : GREY);
+                    }
+                }
+            });
+            pressable(t);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = dp(6);
+            row.addView(t, lp);
+        }
+        hs.addView(row);
+        return hs;
+    }
+
+    private void showRename(final DeckClient.Tile t) {
+        LinearLayout c = newCard("RENAME TILE");
+        final EditText name = field("Name", t.label, false);
+        c.addView(name);
+        final Runnable save = new Runnable() {
+            @Override public void run() {
+                String n = name.getText().toString().trim();
+                if (n.isEmpty()) { needText(name, "Type a name"); return; }
+                hidePanel();
+                if (!n.equals(t.label)) sendEdit(json("op", "rename", "id", t.id, "label", n), true);
+            }
+        };
+        onEnter(name, save);
+        c.addView(pbutton("SAVE", true, click(save)));
+        closeButton(c, "CANCEL", null);
+        wrapCard(c, false);
+        name.setSelectAllOnFocus(true);
+        typeInto(name);
     }
 
     // ---------------------------------------------------------------- widgets
@@ -788,6 +1183,9 @@ public class MainActivity extends Activity {
             actions.addView(r2);
         } else {
             LinearLayout r = hrow();
+            r.addView(cbtn("EDIT", deckState == DeckClient.ONLINE, 1.3f, new View.OnClickListener() {
+                @Override public void onClick(View v) { startEdit(); }
+            }));
             r.addView(cbtn("RELOAD", false, new View.OnClickListener() {
                 @Override public void onClick(View v) { deckClient.refreshNow(); deck.enter(); scheduleHide(); }
             }));
@@ -865,6 +1263,8 @@ public class MainActivity extends Activity {
         final ScrollView sv = panel;
         if (sv == null) return;
         panel = null;
+        InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (im != null) im.hideSoftInputFromWindow(sv.getWindowToken(), 0);
         if (panelCard != null) panelCard.animate().translationY(dp(32)).alpha(0f).setDuration(180).setInterpolator(ACCEL).start();
         sv.animate().alpha(0f).setDuration(200).setInterpolator(ACCEL).withEndAction(new Runnable() {
             @Override public void run() { root.removeView(sv); }
@@ -908,6 +1308,7 @@ public class MainActivity extends Activity {
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.setBackgroundColor(0xEB000000);
+        if (Build.VERSION.SDK_INT >= 26) sv.setDefaultFocusHighlightEnabled(false);
         sv.addView(frame, new FrameLayout.LayoutParams(-1, -2));
         showOverlay(sv, card, frame, settings);
         return sv;
@@ -1052,7 +1453,7 @@ public class MainActivity extends Activity {
     private LinearLayout buildSettingsCard() {
         LinearLayout c = newCard("DOT STANDBY");
         boolean access = hasDndAccess();
-        TextView st = label((access ? "DND ACCESS: GRANTED" : "DND ACCESS: NOT GRANTED") + "   ·   V4.0", 10.5f, access ? DIM_TEXT : accent());
+        TextView st = label((access ? "DND ACCESS: GRANTED" : "DND ACCESS: NOT GRANTED") + "   ·   V4.1", 10.5f, access ? DIM_TEXT : accent());
         st.setPadding(0, dp(6), 0, 0);
         c.addView(st);
 
@@ -1086,7 +1487,7 @@ public class MainActivity extends Activity {
 
         section(c, "STREAM DECK");
         String ds = deckState == DeckClient.ONLINE ? "CONNECTED TO " + (deckPc.isEmpty() ? "PC" : deckPc.toUpperCase())
-            : (deckState == DeckClient.UNPAIRED ? "PAIRING — KEEP DECK.BAT RUNNING" : "PC NOT CONNECTED (OPEN DECK TO CHECK)");
+            : (deckState == DeckClient.UNPAIRED ? "PAIRING…" : "PC NOT CONNECTED (OPEN DECK TO CHECK)");
         c.addView(label(ds, 10.5f, deckState == DeckClient.ONLINE ? accent() : DIM_TEXT));
         c.addView(choice("COLUMNS", "deckCols", DECK_COL_NAMES, 0));
         c.addView(choice("BACK TO CLOCK WHEN IDLE", "deckIdle", DECK_IDLE_NAMES, 3));
@@ -1149,11 +1550,11 @@ public class MainActivity extends Activity {
         c.addView(s);
         String[][] steps = {
             {"1", "Plug the phone into your PC with USB debugging on."},
-            {"2", "On the PC, double-click deck.bat in the DotStandby\\pc-companion folder. It tunnels over USB and pairs automatically."},
-            {"3", "Add shortcuts on the PC. Logos are fetched for you:"},
+            {"2", "On the PC, double-click deck.bat in the DotStandby\\pc-companion folder. It runs in the system tray; right-click its icon and tick Start with Windows to skip this step next time."},
+            {"3", "Tap empty space on the deck, then EDIT. Tap + to add an app, website, media key or routine. Hold and drag to reorder. Anything else, such as key combos, is added on the PC:"},
         };
         for (String[] r : steps) c.addView(stepRow(r[0], r[1]));
-        String[] code = {"python deck.py add YouTube youtube.com", "python deck.py add Spotify", "python deck.py add \"Play/Pause\" media_play_pause", "python deck.py list"};
+        String[] code = {"python deck.py add \"Task Manager\" ctrl+shift+esc", "python deck.py routine Study notion.so wait:2 media_play_pause phone:timer=25"};
         for (String k : code) {
             TextView t = label(k, 10.5f, 0xFFE0E0E0);
             t.setLetterSpacing(0f);

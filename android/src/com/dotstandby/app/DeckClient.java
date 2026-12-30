@@ -43,7 +43,13 @@ public class DeckClient {
     }
 
     public interface LaunchResult {
-        void done(boolean ok, String message);
+        /** phoneSteps: actions a routine wants done on the phone itself, e.g. "timer=25". */
+        void done(boolean ok, String message, List<String> phoneSteps);
+    }
+
+    public interface AppsResult {
+        /** apps is null when the PC could not be reached. */
+        void done(List<String> apps, List<String[]> keys);
     }
 
     private final SharedPreferences sp;
@@ -55,6 +61,7 @@ public class DeckClient {
     private String version = null;
     private int state = -1;
     private String pcName = "";
+    private volatile boolean canEdit;
 
     public DeckClient(Context ctx, SharedPreferences sp) {
         this.sp = sp;
@@ -67,6 +74,8 @@ public class DeckClient {
     }
 
     public void setListener(Listener l) { listener = l; }
+    /** False with a companion older than 1.1, which has no edit API. */
+    public boolean canEdit() { return canEdit; }
     public int state() { return state < 0 ? OFFLINE : state; }
 
     private String base() {
@@ -88,8 +97,8 @@ public class DeckClient {
     }
 
     public void refreshNow() {
-        version = null;
         bg.removeCallbacks(poll);
+        bg.post(new Runnable() { @Override public void run() { version = null; } });
         bg.post(poll);
     }
 
@@ -105,6 +114,7 @@ public class DeckClient {
                 } else if (r.code == 200) {
                     JSONObject o = new JSONObject(new String(r.body, "UTF-8"));
                     pcName = o.optString("pc", "PC");
+                    canEdit = o.optInt("edit", 0) >= 1;
                     setState(ONLINE);
                     String v = o.optString("version", "");
                     if (!v.equals(version)) {
@@ -175,19 +185,29 @@ public class DeckClient {
         return null;
     }
 
-    public void launch(final Tile t, final LaunchResult cb) {
+    public void launch(Tile t, LaunchResult cb) {
+        JSONObject body = new JSONObject();
+        try { body.put("id", t.id); } catch (Exception ignored) { }
+        post("/api/launch", body, cb, false);
+    }
+
+    /** Sends a change to the deck, then reloads it so the phone always shows what the PC saved. */
+    public void edit(JSONObject body, LaunchResult cb) { post("/api/edit", body, cb, true); }
+
+    private void post(final String path, final JSONObject body, final LaunchResult cb, final boolean reload) {
         bg.post(new Runnable() {
             @Override public void run() {
                 boolean ok = false;
                 String msg;
+                final List<String> steps = new ArrayList<>();
                 try {
-                    JSONObject body = new JSONObject();
-                    body.put("id", t.id);
-                    Resp r = request("POST", "/api/launch", body.toString().getBytes("UTF-8"), 1500, 8000);
+                    Resp r = request("POST", path, body.toString().getBytes("UTF-8"), 1500, 8000);
                     if (r.code == 200) {
                         JSONObject o = new JSONObject(new String(r.body, "UTF-8"));
                         ok = o.optBoolean("ok", false);
-                        msg = o.optString("message", ok ? "OPENED" : "FAILED");
+                        msg = o.optString("message", ok ? "DONE" : "FAILED");
+                        JSONArray p = o.optJSONArray("phone");
+                        for (int i = 0; p != null && i < p.length(); i++) steps.add(p.optString(i));
                         setState(ONLINE);
                     } else if (r.code == 401 || r.code == 403) {
                         msg = "NOT PAIRED";
@@ -201,7 +221,46 @@ public class DeckClient {
                 }
                 final boolean fOk = ok;
                 final String fMsg = msg;
-                main.post(new Runnable() { @Override public void run() { cb.done(fOk, fMsg); } });
+                main.post(new Runnable() { @Override public void run() { cb.done(fOk, fMsg, steps); } });
+                if (reload) {
+                    version = null;
+                    bg.removeCallbacks(poll);
+                    if (fOk || state == ONLINE) poll.run();
+                    else { loadCache(); bg.postDelayed(poll, 1000); }
+                }
+            }
+        });
+    }
+
+    /** Installed apps and media keys. The PC needs a few seconds for the first scan, so this asks again until ready. */
+    public void apps(final AppsResult cb) { apps(cb, 0); }
+
+    private void apps(final AppsResult cb, final int tries) {
+        bg.post(new Runnable() {
+            @Override public void run() {
+                List<String> names = null;
+                final List<String[]> keys = new ArrayList<>();
+                try {
+                    Resp r = request("GET", "/api/apps", null, 1500, 5000);
+                    if (r.code == 200) {
+                        JSONObject o = new JSONObject(new String(r.body, "UTF-8"));
+                        if (!o.optBoolean("ready", false) && tries < 60) {
+                            bg.postDelayed(new Runnable() { @Override public void run() { apps(cb, tries + 1); } }, 700);
+                            return;
+                        }
+                        names = new ArrayList<>();
+                        JSONArray a = o.optJSONArray("apps");
+                        for (int i = 0; a != null && i < a.length(); i++) names.add(a.optString(i));
+                        JSONArray k = o.optJSONArray("keys");
+                        for (int i = 0; k != null && i < k.length(); i++) {
+                            JSONObject e = k.optJSONObject(i);
+                            if (e != null) keys.add(new String[]{e.optString("key"), e.optString("label")});
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                final List<String> fNames = names;
+                main.post(new Runnable() { @Override public void run() { cb.done(fNames, keys); } });
             }
         });
     }

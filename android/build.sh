@@ -29,5 +29,5 @@ if [ ! -f "$KS" ]; then
     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DotStandby" >/dev/null 2>&1
 fi
 "$BT/apksigner.bat" sign --ks "$KS" --ks-pass pass:dotstandby --key-pass pass:dotstandby \
-  --out "$HERE/../DotStandby-v4.apk" "$OUT/aligned.apk"
-echo "Built: $(cd "$HERE/.." && pwd)/DotStandby-v4.apk"
+  --out "$HERE/../DotStandby-v4.1.apk" "$OUT/aligned.apk"
+echo "Built: $(cd "$HERE/.." && pwd)/DotStandby-v4.1.apk"

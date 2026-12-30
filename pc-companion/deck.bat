@@ -1,12 +1,9 @@
 @echo off
-title DotStandby Deck
+rem Starts the deck in the background. Look for its icon in the system tray.
 cd /d "%~dp0"
-where python >nul 2>nul
+where pythonw >nul 2>nul
 if %errorlevel%==0 (
-  python deck.py serve
+  start "" pythonw -S -E -s deck_tray.pyw
 ) else (
-  py -3 deck.py serve
+  start "" pyw -3 -S -E -s deck_tray.pyw
 )
-echo.
-echo Deck server stopped.
-pause

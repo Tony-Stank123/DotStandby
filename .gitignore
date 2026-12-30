@@ -7,6 +7,10 @@ android/build/
 # per-PC deck config (contains the pairing token) and cached icons
 pc-companion/deck.json
 pc-companion/icons/
+pc-companion/deck.lock
+pc-companion/deck*.log
+pc-companion/deck.broken.json
+pc-companion/*.tmp
 __pycache__/
 *.pyc
 # original v3 APK
